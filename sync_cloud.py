@@ -199,97 +199,184 @@ def detect_phase_and_round(match_obj: dict) -> tuple[int, str, str]:
     return phase, round_str, match_name
 
 
-def fetch_pandascore_matches(token: str, aliases: dict[str, str]) -> dict | None:
-    """拉取 PandaScore Free API（/csgo/matches/running|upcoming|past），零爬虫风险"""
-    headers = {"Authorization": f"Bearer {token}"}
-    endpoints = [
-        ("running", "https://api.pandascore.co/csgo/matches/running?per_page=30"),
-        ("upcoming", "https://api.pandascore.co/csgo/matches/upcoming?per_page=40"),
-        ("past", "https://api.pandascore.co/csgo/matches/past?per_page=50"),
-    ]
+def find_latest_major_serie(headers: dict) -> dict | None:
+    """自动发现最新一届 CS2 Major（避免 Major 完赛后被日常小比赛挤出 past?per_page=50）"""
+    candidates = []
+    # 1) 查联赛名含 Major 的最新系列赛（如 PGL Major / BLAST.tv Major / StarLadder Major）
+    try:
+        leagues = http_json("https://api.pandascore.co/csgo/leagues?search[name]=Major&per_page=30", headers=headers)
+        for lg in leagues or []:
+            lg_name = lg.get("name") or ""
+            if "major" not in lg_name.lower() or "tribo" in lg_name.lower():
+                continue
+            for s in (lg.get("series") or []):
+                fname = s.get("full_name") or s.get("name") or ""
+                if any(bad in fname.lower() for bad in ("rmr", "qualifier", "open", "closed")):
+                    continue
+                if s.get("begin_at"):
+                    candidates.append({
+                        "id": s["id"],
+                        "title": f"{lg_name} {fname}".strip(),
+                        "begin_at": s["begin_at"],
+                    })
+    except Exception as exc:
+        print(f"[WARN] Major leagues 查询失败: {exc}", file=sys.stderr)
 
-    all_rows = []
+    # 2) 查系列赛名直接含 Major 的（如 IEM Cologne Major 2026）
+    try:
+        series = http_json("https://api.pandascore.co/csgo/series?search[name]=Major&sort=-begin_at&per_page=15", headers=headers)
+        for s in series or []:
+            fname = s.get("full_name") or s.get("name") or ""
+            lg_name = (s.get("league") or {}).get("name") or ""
+            if any(bad in fname.lower() for bad in ("rmr", "qualifier", "open", "closed")):
+                continue
+            if s.get("begin_at"):
+                candidates.append({
+                    "id": s["id"],
+                    "title": f"{lg_name} {fname}".strip() if lg_name and lg_name.lower() not in fname.lower() else fname,
+                    "begin_at": s["begin_at"],
+                })
+    except Exception as exc:
+        print(f"[WARN] Major series 查询失败: {exc}", file=sys.stderr)
+
+    if not candidates:
+        return None
+
+    # 优先选已经开赛或最近结束的一届 Major（不选半年后尚未开打的未来占位）
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    started = [c for c in candidates if c["begin_at"] <= now_iso]
+    pool = started if started else candidates
+    pool.sort(key=lambda c: c["begin_at"], reverse=True)
+    return pool[0]
+
+
+def convert_ps_match(m: dict, aliases: dict[str, str], event_override: str = "") -> dict | None:
+    mid = str(m.get("id") or "")
+    opponents = m.get("opponents") or []
+    if not mid or len(opponents) < 2:
+        return None
+    o1 = (opponents[0].get("opponent") or {})
+    o2 = (opponents[1].get("opponent") or {})
+    team_a = normalize_team(o1.get("name") or "", aliases)
+    team_b = normalize_team(o2.get("name") or "", aliases)
+    if not team_a or not team_b:
+        return None
+
+    raw_status = (m.get("status") or "").lower()
+    status = "live" if raw_status == "running" else ("finished" if raw_status == "finished" else "scheduled")
+
+    id1, id2 = o1.get("id"), o2.get("id")
+    scores_map = {r.get("team_id"): int(r.get("score") or 0) for r in (m.get("results") or []) if r.get("team_id") is not None}
+    s1 = scores_map.get(id1, 0)
+    s2 = scores_map.get(id2, 0)
+
+    bo = int(m.get("number_of_games") or 3)
+    if bo not in (1, 3, 5):
+        bo = 3
+    start_ms = parse_iso_ms(m.get("begin_at") or m.get("scheduled_at"))
+
+    league_name = (m.get("league") or {}).get("name") or ""
+    serie_name = (m.get("serie") or {}).get("full_name") or (m.get("serie") or {}).get("name") or ""
+    event_title = event_override or f"{league_name} {serie_name}".strip()
+
+    phase, round_str, label = detect_phase_and_round(m)
+    winner_id = m.get("winner_id")
+    winner_name = team_a if winner_id == id1 else (team_b if winner_id == id2 else None)
+
+    return {
+        "id": f"ps_{mid}",
+        "source": "pandascore",
+        "a": team_a,
+        "b": team_b,
+        "bo": bo,
+        "status": status,
+        "score": [s1, s2] if status == "finished" else None,
+        "maps": [s1, s2] if status == "live" else None,
+        "winner": winner_name,
+        "start": start_ms,
+        "event": event_title,
+        "phase": phase,
+        "round": round_str,
+        "label": label,
+    }
+
+
+def fetch_pandascore_matches(token: str, aliases: dict[str, str]) -> dict | None:
+    """拉取 PandaScore Free API：精准锁定最新 Major 全赛段（107 场）+ 全站实时/赛程"""
+    headers = {"Authorization": f"Bearer {token}"}
     major_rows = []
     major_title = ""
-    seen_ids = set()
 
-    for bucket, url in endpoints:
-        try:
-            items = http_json(url, headers=headers)
-            if not isinstance(items, list):
-                continue
-        except urllib.error.HTTPError as exc:
-            print(f"[WARN] PandaScore {bucket} HTTP {exc.code}", file=sys.stderr)
-            continue
-        except Exception as exc:
-            print(f"[WARN] PandaScore {bucket} 异常: {exc}", file=sys.stderr)
-            continue
+    # 1. 精准按 serie_id 拉全最新一届 Major 全部场次（Stage 1/2/3 + Playoffs）
+    major_serie = find_latest_major_serie(headers)
+    if major_serie:
+        major_title = major_serie["title"]
+        raw_major = []
+        for page in (1, 2):
+            try:
+                chunk = http_json(
+                    f"https://api.pandascore.co/csgo/matches?filter[serie_id]={major_serie['id']}&sort=begin_at&per_page=100&page={page}",
+                    headers=headers,
+                )
+                if not chunk:
+                    break
+                raw_major.extend(chunk)
+                if len(chunk) < 100:
+                    break
+            except Exception as exc:
+                print(f"[WARN] Major serie page {page} 拉取失败: {exc}", file=sys.stderr)
+                break
 
-        for m in items:
-            mid = str(m.get("id") or "")
-            if not mid or mid in seen_ids:
-                continue
-            opponents = m.get("opponents") or []
-            if len(opponents) < 2:
-                continue
-            o1 = (opponents[0].get("opponent") or {})
-            o2 = (opponents[1].get("opponent") or {})
-            team_a = normalize_team(o1.get("name") or "", aliases)
-            team_b = normalize_team(o2.get("name") or "", aliases)
-            if not team_a or not team_b:
-                continue
+        # 按阶段分组，严格赋予瑞士轮 1..5 轮次与淘汰赛顺序
+        by_phase: dict[int, list[dict]] = {1: [], 2: [], 3: [], 4: []}
+        for m in raw_major:
+            row = convert_ps_match(m, aliases, event_override=major_title)
+            if row:
+                by_phase.setdefault(row["phase"], []).append(row)
 
-            seen_ids.add(mid)
-            raw_status = (m.get("status") or "").lower()
-            status = "live" if raw_status == "running" else ("finished" if raw_status == "finished" else "scheduled")
+        for ph in (1, 2, 3):
+            rows_ph = sorted(by_phase[ph], key=lambda x: (x.get("start") or 0, x["id"]))
+            for idx, r in enumerate(rows_ph):
+                # 标准 16 队瑞士轮 33 场分轮：8 + 8 + 8 + 6 + 3
+                if idx < 8:
+                    r["round"] = "1"
+                elif idx < 16:
+                    r["round"] = "2"
+                elif idx < 24:
+                    r["round"] = "3"
+                elif idx < 30:
+                    r["round"] = "4"
+                else:
+                    r["round"] = "5"
+                major_rows.append(r)
 
-            # 提取结果比分（按 opponent id 对齐）
-            id1, id2 = o1.get("id"), o2.get("id")
-            scores_map = {r.get("team_id"): int(r.get("score") or 0) for r in (m.get("results") or []) if r.get("team_id") is not None}
-            s1 = scores_map.get(id1, 0)
-            s2 = scores_map.get(id2, 0)
+        # 淘汰赛：严格按 QF #1..#4 -> SF #1..#2 -> 季军赛 -> 决赛 排序
+        def playoff_sort_key(r: dict):
+            lbl = (r.get("label") or "").lower()
+            order = {"四分之一决赛": 1, "半决赛": 2, "季军赛": 3, "决赛": 4}.get(r["round"], 5)
+            num_m = re.search(r"(?:quarterfinal|semifinal)\s*#?(\d)", lbl)
+            sub = int(num_m.group(1)) if num_m else 9
+            return (order, sub, r.get("start") or 0)
 
-            bo = int(m.get("number_of_games") or 3)
-            if bo not in (1, 3, 5):
-                bo = 3
-            start_ms = parse_iso_ms(m.get("begin_at") or m.get("scheduled_at"))
+        for r in sorted(by_phase[4], key=playoff_sort_key):
+            major_rows.append(r)
 
-            league_name = (m.get("league") or {}).get("name") or ""
-            serie_name = (m.get("serie") or {}).get("full_name") or (m.get("serie") or {}).get("name") or ""
-            event_title = f"{league_name} {serie_name}".strip()
-            is_major = "major" in event_title.lower()
-
-            phase, round_str, label = detect_phase_and_round(m)
-            winner_id = m.get("winner_id")
-            winner_name = team_a if winner_id == id1 else (team_b if winner_id == id2 else None)
-
-            row = {
-                "id": f"ps_{mid}",
-                "source": "pandascore",
-                "a": team_a,
-                "b": team_b,
-                "bo": bo,
-                "status": status,
-                "score": [s1, s2] if status == "finished" else None,
-                "maps": [s1, s2] if status == "live" else None,
-                "winner": winner_name,
-                "start": start_ms,
-                "event": event_title,
-                "phase": phase,
-                "round": round_str,
-                "label": label,
-            }
-            all_rows.append(row)
-            if is_major:
-                if not major_title:
-                    major_title = event_title
-                major_rows.append(row)
+    # 2. 同时拉全站正在进行的 CS2 比赛（供赛场全站直播展示）
+    all_live = []
+    try:
+        running = http_json("https://api.pandascore.co/csgo/matches/running?per_page=30", headers=headers)
+        for m in running or []:
+            row = convert_ps_match(m, aliases)
+            if row:
+                all_live.append(row)
+    except Exception as exc:
+        print(f"[WARN] PandaScore running 异常: {exc}", file=sys.stderr)
 
     return {
         "majorTitle": major_title,
         "majorRows": major_rows,
-        "allRows": all_rows,
-        "liveCount": sum(1 for r in all_rows if r["status"] == "live"),
+        "allRows": all_live,
+        "liveCount": len(all_live),
     }
 
 
