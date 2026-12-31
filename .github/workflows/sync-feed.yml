@@ -1,0 +1,58 @@
+name: Sync Clutch Lab Cloud Feed
+
+on:
+  schedule:
+    # 每 10 分钟定时同步一次 PandaScore 赛程/赛果与 Valve VRS（公开仓免费无限分钟）
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-sync"
+  cancel-in-progress: true
+
+jobs:
+  sync-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore previous ledger (if published)
+        continue-on-error: true
+        run: |
+          mkdir -p docs
+          if [ -n "${{ vars.PAGES_BASE_URL }}" ]; then
+            curl -fsSL "${{ vars.PAGES_BASE_URL }}/ledger.json" -o docs/ledger.json || true
+          fi
+
+      - name: Run Clutch Lab L1 Cloud Sync
+        env:
+          PANDASCORE_TOKEN: ${{ secrets.PANDASCORE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 sync_cloud.py --out docs
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
